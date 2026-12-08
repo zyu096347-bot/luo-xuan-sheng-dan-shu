@@ -985,17 +985,24 @@ function sha256Hex(ascii) {
          尤其 DPR=2 时画布像素是 4 倍。所以按实测帧率自动降档：
          降 DPR 上限、隔点画粒子、关飘雪和烟花、去掉星星的实时阴影；
          流畅一段时间后再逐档升回来。华为 / 鸿蒙机型开局直接从中档起步，
-         不用先卡几秒再降。画面效果只降不升档时才变，iPhone 上仍是满画质。 */
+         不用先卡几秒再降。画面效果只降不升档时才变，iPhone 上仍是满画质。
+         —— 第二轮（2026-12-08 晚，上一轮只好了一点）：
+         上轮只减了绘制量，没动每帧最大的 CPU 开销：project() 里每颗粒子
+         都重算一次 cos/sin（每帧约 1 万次），星空每帧 230 次 arc + sin，
+         粒子闪烁每帧 9000 次 sin。本轮把这些都省掉：自转三角函数每帧只
+         算一次、星空预渲染到离屏画布、粒子闪烁隔帧算一半；另加超低档
+         （DPR 0.8、隔 6 点画），卡得厉害时一次连降两档、1 秒就检一次。 */
       var QUALITY = [
         { dpr: 2,    cloud: 1, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
         { dpr: 1.5,  cloud: 2, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
         { dpr: 1.25, cloud: 3, band: 2, snow: false, fire: true,  core: false, starShadow: false },
-        { dpr: 1,    cloud: 4, band: 2, snow: false, fire: false, core: false, starShadow: false }
+        { dpr: 1,    cloud: 4, band: 2, snow: false, fire: false, core: false, starShadow: false },
+        { dpr: 0.8,  cloud: 6, band: 3, snow: false, fire: false, core: false, starShadow: false }
       ];
       var quality = (function () {
         var ua = navigator.userAgent || '';
-        if (/Huawei|HarmonyOS/i.test(ua)) return 1;
-        if (/Android/i.test(ua) && (navigator.hardwareConcurrency || 8) <= 6) return 1;
+        if (/Huawei|HarmonyOS/i.test(ua)) return 2;
+        if (/Android/i.test(ua) && ((navigator.hardwareConcurrency || 8) <= 6 || (navigator.deviceMemory && navigator.deviceMemory <= 4))) return 2;
         return 0;
       })();
       var Q = QUALITY[quality];
@@ -1015,6 +1022,7 @@ function sha256Hex(ascii) {
         canvas.style.height = H + 'px';
         ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
         layout();
+        buildStarCanvas();
       }
 
       /* ================= 树的几何（anvaka/atree 原理） =================
@@ -1049,8 +1057,12 @@ function sha256Hex(ascii) {
       var rot = 0;        // 树体自转角（变速积分，非匀速）
       var bandSpin = 0;   // 螺旋光带盘旋相位（变速积分）
       var ringPhase = 0;  // 树底光圈独立相位（变速积分，与树体不同步）
+      /* 自转三角函数每帧只算一次：原来 project() 里每颗粒子都重算一遍
+         cos/sin，每帧约 1 万次调用，是低端机最主要的 CPU 开销之一 */
+      var rotCached = null, ROT_C = 1, ROT_S = 0;
       function project(x, y, z, out) {
-        var cr = Math.cos(rot), sr = Math.sin(rot);
+        if (rot !== rotCached) { ROT_C = Math.cos(rot); ROT_S = Math.sin(rot); rotCached = rot; }
+        var cr = ROT_C, sr = ROT_S;
         var x1 = x * cr + z * sr;
         var z1 = -x * sr + z * cr;
         var persp = 1 + z1 * 0.16; // 近大远小
@@ -1301,6 +1313,28 @@ function sha256Hex(ascii) {
           });
         }
       })();
+      /* 星空预渲染：原来每帧 230 次 arc + 230 次 sin 画星星，低端机很吃力。
+         现在尺寸变化时一次性画到离屏画布，每帧只贴一张图；另留约 38 颗
+         星星用便宜的 fillRect 做闪烁，星空还是活的。 */
+      var starCanvas = null;
+      var twinkleStars = [];
+      (function () { for (var i = 0; i < stars.length; i += 6) twinkleStars.push(stars[i]); })();
+      function buildStarCanvas() {
+        if (!W || !H) return;
+        starCanvas = document.createElement('canvas');
+        starCanvas.width = Math.round(W * DPR);
+        starCanvas.height = Math.round(H * DPR);
+        var sc = starCanvas.getContext('2d');
+        for (var i = 0; i < stars.length; i++) {
+          var st = stars[i];
+          sc.globalAlpha = st.a;
+          sc.fillStyle = st.warm ? '#ffe9d6' : '#f4f6ff';
+          sc.beginPath();
+          sc.arc(st.fx * W * DPR, st.fy * H * DPR, Math.max(0.6, st.r * DPR), 0, Math.PI * 2);
+          sc.fill();
+        }
+        sc.globalAlpha = 1;
+      }
 
       /* ================= 粒子云（树体） =================
          骨架采样自 t·sin(t) / t·cos(t) 螺旋，再叠加锥体填充粒子，
@@ -2690,24 +2724,29 @@ function sha256Hex(ascii) {
 
       /* ================= 主循环 ================= */
       var last = 0;
+      var frameNo = 0;
       var fpsFrames = 0, fpsLastCheck = 0, fpsGoodStreak = 0;
       function frame(now) {
         requestAnimationFrame(frame);
+        frameNo++;
         var dt = Math.min(50, now - last || 16); last = now;
         var tsec = now / 1000;
 
-        /* 帧率监测：每 2 秒算一次平均帧率，低于 42 帧降一档画质，
+        /* 帧率监测：每 1 秒算一次平均帧率，低于 42 帧降一档画质，
+           卡得很厉害（低于 25 帧）一次连降两档，别让用户一卡卡好几秒；
            高于 57 帧连续 8 秒升回一档（升档封顶满画质） */
         if (!fpsLastCheck) fpsLastCheck = now;
         fpsFrames++;
-        if (now - fpsLastCheck >= 2000) {
+        if (now - fpsLastCheck >= 1000) {
           var fps = fpsFrames * 1000 / (now - fpsLastCheck);
           fpsFrames = 0; fpsLastCheck = now;
-          if (fps < 42 && quality < QUALITY.length - 1) {
+          if (fps < 25 && quality < QUALITY.length - 1) {
+            quality = Math.min(QUALITY.length - 1, quality + 2); applyQuality(); fpsGoodStreak = 0;
+          } else if (fps < 42 && quality < QUALITY.length - 1) {
             quality++; applyQuality(); fpsGoodStreak = 0;
           } else if (fps > 57 && quality > 0) {
             fpsGoodStreak++;
-            if (fpsGoodStreak >= 4) { quality--; applyQuality(); fpsGoodStreak = 0; }
+            if (fpsGoodStreak >= 8) { quality--; applyQuality(); fpsGoodStreak = 0; }
           } else {
             fpsGoodStreak = 0;
           }
@@ -2721,16 +2760,20 @@ function sha256Hex(ascii) {
         ctx.fillStyle = C(cur.bg);
         ctx.fillRect(0, 0, W, H);
 
-        /* 星空 */
-        ctx.fillStyle = '#fff';
-        for (var i = 0; i < stars.length; i++) {
-          var st = stars[i];
-          var tw = reduceMotion ? 1 : 0.72 + 0.28 * Math.sin(tsec * st.sp + st.ph);
-          ctx.globalAlpha = st.a * tw;
-          ctx.fillStyle = st.warm ? '#ffe9d6' : '#f4f6ff';
-          ctx.beginPath();
-          ctx.arc(st.fx * W, st.fy * H, st.r, 0, Math.PI * 2);
-          ctx.fill();
+        /* 星空：预渲染好的离屏画布，每帧只贴一张图 */
+        if (starCanvas) {
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(starCanvas, 0, 0);
+          ctx.restore();
+        }
+        if (!reduceMotion) {
+          ctx.fillStyle = '#fff';
+          for (var ti = 0; ti < twinkleStars.length; ti++) {
+            var tst = twinkleStars[ti];
+            ctx.globalAlpha = tst.a * (0.25 + 0.55 * Math.abs(Math.sin(tsec * tst.sp + tst.ph)));
+            ctx.fillRect(tst.fx * W - tst.r, tst.fy * H - tst.r, tst.r * 2, tst.r * 2);
+          }
         }
         ctx.globalAlpha = 1;
 
@@ -2790,7 +2833,11 @@ function sha256Hex(ascii) {
             if (rr2 > maxR && rr2 > 0.001) { p.x *= maxR / rr2; p.z *= maxR / rr2; }
           }
           project(p.x, yy, p.z, P);
-          var tw2 = reduceMotion ? 1 : 0.7 + 0.3 * Math.sin(tsec * p.sp + p.ph);
+          /* 闪烁隔帧算一半：每颗粒子隔一帧才重算一次 sin，省一半三角函数 */
+          var tw2;
+          if (reduceMotion) tw2 = 1;
+          else if (((j + frameNo) & 1) === 0) { p.tw = 0.7 + 0.3 * Math.sin(tsec * p.sp + p.ph); tw2 = p.tw; }
+          else tw2 = (p.tw === undefined ? 1 : p.tw);
           var fadeTop = yy > TREE_H ? Math.max(0, 1 - (yy - TREE_H) * 8) : 1;
           drawGlow(SPR[p.sprK], P.x, P.y, p.size * P.s, p.a * tw2 * fadeTop * (0.55 + 0.45 * P.s));
           // 亮芯（低画质档跳过，省 9000 次 fillRect）
