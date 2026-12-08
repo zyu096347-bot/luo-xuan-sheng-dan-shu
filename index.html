@@ -979,10 +979,35 @@ function sha256Hex(ascii) {
 
       var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+      /* ================= 自适应画质（华为等安卓机卡顿优化） =================
+         每帧要画约 9000 个粒子 + 780 个光带点，全部走 'lighter' 叠加混合，
+         在 iPhone 的 Safari 上很快，但在华为浏览器 / 安卓 WebView 里很吃力，
+         尤其 DPR=2 时画布像素是 4 倍。所以按实测帧率自动降档：
+         降 DPR 上限、隔点画粒子、关飘雪和烟花、去掉星星的实时阴影；
+         流畅一段时间后再逐档升回来。华为 / 鸿蒙机型开局直接从中档起步，
+         不用先卡几秒再降。画面效果只降不升档时才变，iPhone 上仍是满画质。 */
+      var QUALITY = [
+        { dpr: 2,    cloud: 1, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
+        { dpr: 1.5,  cloud: 2, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
+        { dpr: 1.25, cloud: 3, band: 2, snow: false, fire: true,  core: false, starShadow: false },
+        { dpr: 1,    cloud: 4, band: 2, snow: false, fire: false, core: false, starShadow: false }
+      ];
+      var quality = (function () {
+        var ua = navigator.userAgent || '';
+        if (/Huawei|HarmonyOS/i.test(ua)) return 1;
+        if (/Android/i.test(ua) && (navigator.hardwareConcurrency || 8) <= 6) return 1;
+        return 0;
+      })();
+      var Q = QUALITY[quality];
+      function applyQuality() {
+        Q = QUALITY[quality];
+        resize();
+      }
+
       /* ================= 画布尺寸 ================= */
       var W = 0, H = 0, DPR = 1;
       function resize() {
-        DPR = Math.min(window.devicePixelRatio || 1, 2);
+        DPR = Math.min(window.devicePixelRatio || 1, Q.dpr);
         W = window.innerWidth; H = window.innerHeight;
         canvas.width = Math.round(W * DPR);
         canvas.height = Math.round(H * DPR);
@@ -1398,7 +1423,7 @@ function sha256Hex(ascii) {
         traceStar(P.x, P.y + R * 0.13, R, sway);
         ctx.fillStyle = C(cur.starThick);
         ctx.shadowColor = C(cur.starGlow, 0.85);
-        ctx.shadowBlur = 24;
+        ctx.shadowBlur = Q.starShadow ? 24 : 0;
         ctx.fill();
         ctx.shadowBlur = 0;
         // 主面：左上亮、右下深的粉色渐变
@@ -2665,10 +2690,28 @@ function sha256Hex(ascii) {
 
       /* ================= 主循环 ================= */
       var last = 0;
+      var fpsFrames = 0, fpsLastCheck = 0, fpsGoodStreak = 0;
       function frame(now) {
         requestAnimationFrame(frame);
         var dt = Math.min(50, now - last || 16); last = now;
         var tsec = now / 1000;
+
+        /* 帧率监测：每 2 秒算一次平均帧率，低于 42 帧降一档画质，
+           高于 57 帧连续 8 秒升回一档（升档封顶满画质） */
+        if (!fpsLastCheck) fpsLastCheck = now;
+        fpsFrames++;
+        if (now - fpsLastCheck >= 2000) {
+          var fps = fpsFrames * 1000 / (now - fpsLastCheck);
+          fpsFrames = 0; fpsLastCheck = now;
+          if (fps < 42 && quality < QUALITY.length - 1) {
+            quality++; applyQuality(); fpsGoodStreak = 0;
+          } else if (fps > 57 && quality > 0) {
+            fpsGoodStreak++;
+            if (fpsGoodStreak >= 4) { quality--; applyQuality(); fpsGoodStreak = 0; }
+          } else {
+            fpsGoodStreak = 0;
+          }
+        }
 
         /* 主题过渡：调色板逐帧向目标主题插值（放在绘制前，本帧即用新色） */
         stepPalette(dt);
@@ -2735,8 +2778,8 @@ function sha256Hex(ascii) {
         }
         ctx.globalAlpha = 1;
 
-        /* 粒子云 */
-        for (var j = 0; j < cloud.length; j++) {
+        /* 粒子云（低画质档隔点画，省一半以上绘制量） */
+        for (var j = 0; j < cloud.length; j += Q.cloud) {
           var p = cloud[j];
           var yy = p.y;
           if (p.rise && !reduceMotion) {
@@ -2750,15 +2793,17 @@ function sha256Hex(ascii) {
           var tw2 = reduceMotion ? 1 : 0.7 + 0.3 * Math.sin(tsec * p.sp + p.ph);
           var fadeTop = yy > TREE_H ? Math.max(0, 1 - (yy - TREE_H) * 8) : 1;
           drawGlow(SPR[p.sprK], P.x, P.y, p.size * P.s, p.a * tw2 * fadeTop * (0.55 + 0.45 * P.s));
-          // 亮芯
-          ctx.globalAlpha = 0.75 * tw2 * fadeTop;
-          ctx.fillStyle = '#fff';
-          ctx.fillRect(P.x - 0.7, P.y - 0.7, 1.4, 1.4);
+          // 亮芯（低画质档跳过，省 9000 次 fillRect）
+          if (Q.core) {
+            ctx.globalAlpha = 0.75 * tw2 * fadeTop;
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(P.x - 0.7, P.y - 0.7, 1.4, 1.4);
+          }
         }
 
         /* 螺旋光带：s 随时间上行，绕树约 5.5 圈 */
         var flow = reduceMotion ? 0 : (tsec * 0.045) % 1;
-        for (var b = 0; b < BAND_N; b++) {
+        for (var b = 0; b < BAND_N; b += Q.band) {
           var s0 = band[b];
           var s = (s0 + flow) % 1;              // 由下往上流动
           var tt = (1 - s) * T_MAX + bandSpin;  // 盘旋相位（变速积分，忽快忽慢）
@@ -2776,9 +2821,9 @@ function sha256Hex(ascii) {
         }
         ctx.globalAlpha = 1;
 
-        /* 烟花 */
+        /* 烟花（最低画质档不放新烟花） */
         if (!reduceMotion) {
-          if (now > nextBoom && fireworks.length < 2) launchBoom(now);
+          if (now > nextBoom && fireworks.length < 2 && Q.fire) launchBoom(now);
           for (var f = fireworks.length - 1; f >= 0; f--) {
             var fw = fireworks[f];
             fw.y += fw.vy * (dt / 16.7);
@@ -2806,8 +2851,8 @@ function sha256Hex(ascii) {
         /* 树顶星星（不透明层最后画，保证 crisp） */
         drawStar(now);
 
-        /* 飘雪（最前景，轻轻覆在画面上） */
-        drawSnow(now, dt);
+        /* 飘雪（低画质档关闭，最前景） */
+        if (Q.snow) drawSnow(now, dt);
 
         /* 存图抓帧：本帧是在无选中圈状态下渲染的干净画面，抓它导出高清 PNG，
            导出后把之前的选中状态恢复回来 */
