@@ -997,12 +997,18 @@ function sha256Hex(ascii) {
          加上隔点画粒子，密度和清晰度一起掉。这轮反过来：粒子只少减
          一点（9000→7500，树看着照样满），DPR 底线抬到 1、超低档整个
          砍掉，低档隔点也收紧（最多隔 1 点画），宁可少画特效也不糊画布；
-         华为 / 鸿蒙及低配安卓开局从第 2 档起步（DPR 1.5），扛不住再自动降。 */
+         华为 / 鸿蒙及低配安卓开局从第 2 档起步（DPR 1.5），扛不住再自动降。
+         —— 第四轮（2026-12-08 晚，第三轮后安卓还是糊）：
+         第三轮没治本：DPR 底线 1 在 3 倍屏上还是糊，而且升档太难——
+         要高于 57 帧连续 8 秒才升一档，安卓上帧率常年在 45~55 之间晃，
+         一旦掉下去就再也升不回来，等于永久糊。这轮改三点：DPR 底线
+         抬到 1.5、降档先砍粒子和特效、DPR 最后才降；升档放宽到高于
+         50 帧连续 3 秒就升一档；开头 3 秒不降档，加载那一下的卡顿不算数。 */
       var QUALITY = [
         { dpr: 2,    cloud: 1, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
-        { dpr: 1.5,  cloud: 1, band: 1, snow: true,  fire: true,  core: true,  starShadow: true  },
-        { dpr: 1.25, cloud: 2, band: 1, snow: false, fire: true,  core: true,  starShadow: false },
-        { dpr: 1,    cloud: 2, band: 2, snow: false, fire: false, core: false, starShadow: false }
+        { dpr: 2,    cloud: 2, band: 1, snow: false, fire: true,  core: true,  starShadow: false },
+        { dpr: 1.5,  cloud: 2, band: 2, snow: false, fire: true,  core: false, starShadow: false },
+        { dpr: 1.5,  cloud: 3, band: 2, snow: false, fire: false, core: false, starShadow: false }
       ];
       var quality = (function () {
         var ua = navigator.userAgent || '';
@@ -2730,28 +2736,31 @@ function sha256Hex(ascii) {
       /* ================= 主循环 ================= */
       var last = 0;
       var frameNo = 0;
-      var fpsFrames = 0, fpsLastCheck = 0, fpsGoodStreak = 0;
+      var fpsFrames = 0, fpsLastCheck = 0, fpsGoodStreak = 0, firstFrameAt = 0;
       function frame(now) {
         requestAnimationFrame(frame);
         frameNo++;
+        if (!firstFrameAt) firstFrameAt = now;
         var dt = Math.min(50, now - last || 16); last = now;
         var tsec = now / 1000;
 
         /* 帧率监测：每 1 秒算一次平均帧率，低于 42 帧降一档画质，
            卡得很厉害（低于 25 帧）一次连降两档，别让用户一卡卡好几秒；
-           高于 57 帧连续 8 秒升回一档（升档封顶满画质） */
+           高于 50 帧连续 3 秒升回一档（升档封顶满画质）；
+           开头 3 秒不降档，加载那一下的卡顿不算数。 */
         if (!fpsLastCheck) fpsLastCheck = now;
         fpsFrames++;
         if (now - fpsLastCheck >= 1000) {
           var fps = fpsFrames * 1000 / (now - fpsLastCheck);
           fpsFrames = 0; fpsLastCheck = now;
-          if (fps < 25 && quality < QUALITY.length - 1) {
+          var warmedUp = (now - firstFrameAt >= 3000);
+          if (warmedUp && fps < 25 && quality < QUALITY.length - 1) {
             quality = Math.min(QUALITY.length - 1, quality + 2); applyQuality(); fpsGoodStreak = 0;
-          } else if (fps < 42 && quality < QUALITY.length - 1) {
+          } else if (warmedUp && fps < 42 && quality < QUALITY.length - 1) {
             quality++; applyQuality(); fpsGoodStreak = 0;
-          } else if (fps > 57 && quality > 0) {
+          } else if (fps > 50 && quality > 0) {
             fpsGoodStreak++;
-            if (fpsGoodStreak >= 8) { quality--; applyQuality(); fpsGoodStreak = 0; }
+            if (fpsGoodStreak >= 3) { quality--; applyQuality(); fpsGoodStreak = 0; }
           } else {
             fpsGoodStreak = 0;
           }
